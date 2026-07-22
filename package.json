@@ -1,0 +1,132 @@
+# Aircall Queue Announcer
+
+Middleware that tells inbound callers how many people are ahead of them in
+an Aircall queue, by dynamically swapping the phone number's welcome
+message MP3 as the queue size changes.
+
+## How it works
+
+1. Aircall sends a webhook to this app every time a call starts, is
+   answered, or hangs up.
+2. This app keeps an in-memory count of callers currently waiting per
+   Aircall phone number.
+3. Whenever that count changes, it calls the Aircall API to update the
+   number's welcome message to a pre-recorded MP3 saying the new count
+   ("There are 3 callers ahead of you...").
+4. This same app also hosts those MP3 files at a public URL, since
+   Aircall just needs an HTTPS link — it doesn't matter who serves it.
+
+```
+Aircall  ── webhook (call events) ──▶  Your App ──▶ Aircall API (update welcome message)
+                                          │
+                                          └──▶ serves /audio/position-N.mp3 (Aircall fetches these)
+```
+
+**Important limitation to set expectations correctly:** the webhook for a
+new call arrives *after* that call has already started ringing, so the
+brand-new caller's own greeting can't be perfectly instantaneous — the
+update mainly guarantees the *next* caller who dials in hears an accurate
+count. In practice, with normal queue turnover this lag is on the order of
+a second or two, which is generally fine, but it's not a hard real-time
+guarantee.
+
+---
+
+## Step-by-step setup
+
+### 1. Get the code running locally
+```bash
+cd aircall-queue-app
+npm install
+cp .env.example .env
+```
+
+### 2. Fill in `.env` — this is what changes per environment
+Open `.env` and set:
+
+| Variable | Where to get it | Changes per environment? |
+|---|---|---|
+| `AIRCALL_API_ID` / `AIRCALL_API_TOKEN` | Aircall dashboard → Integrations & API → API Keys | **Yes** — different per Aircall account (e.g. sandbox vs. production) |
+| `AIRCALL_NUMBER_IDS` | `GET https://api.aircall.io/v1/numbers` with those credentials | **Yes** — the specific queue number(s) you're managing |
+| `PUBLIC_BASE_URL` | The HTTPS URL of wherever you deploy this app | **Yes** — changes every time you redeploy to a new host/domain |
+| `WEBHOOK_SECRET` | Anything you generate yourself, e.g. `openssl rand -hex 24` | **Yes** — generate a fresh one per environment, never reuse across prod/staging |
+| `PORT` | Usually left as-is; some hosts (Render, Railway) inject their own `PORT` automatically | Rarely |
+| `MAX_ANNOUNCED_POSITION` | Your choice — how high to count before saying "several callers" | Optional tuning |
+| `OPENAI_API_KEY` | Only needed once, to generate the MP3s (step 3) | Yes, if you swap TTS providers |
+
+### 3. Generate the announcement audio files
+```bash
+npm run generate-audio
+```
+This creates `audio/position-0.mp3` through `audio/position-<MAX>.mp3` plus
+`audio/position-max.mp3`, using OpenAI's TTS API. Re-run this any time you
+want to change the wording or voice.
+
+**If you'd rather use different pre-recorded audio** (e.g. professionally
+voiced by a human, or a different TTS provider like Amazon Polly, Google
+Cloud TTS, or ElevenLabs): skip this script and just drop correctly-named
+MP3 files directly into the `audio/` folder yourself — `position-0.mp3`,
+`position-1.mp3`, `position-2.mp3`, ... `position-<MAX>.mp3`,
+`position-max.mp3`. The app doesn't care how they were made.
+
+### 4. Deploy the app somewhere with a public HTTPS URL
+Aircall's servers need to reach both your webhook endpoint and your audio
+files, so this can't run on `localhost`. Any Node host works — for
+example, with **Render**:
+1. Push this folder to a GitHub repo.
+2. In Render: New → Web Service → connect the repo.
+3. Build command: `npm install`. Start command: `npm start`.
+4. Add all the `.env` variables in Render's Environment tab (**except**
+   `PUBLIC_BASE_URL`, which you set *after* Render gives you the URL,
+   e.g. `https://aircall-queue-announcer.onrender.com`).
+5. Redeploy once `PUBLIC_BASE_URL` is set correctly, since it's baked into
+   the URLs handed to Aircall.
+
+(Railway, Fly.io, a plain VPS behind Caddy/Nginx with a Let's Encrypt
+cert, or AWS Elastic Beanstalk all work the same way — the only
+requirement is a public HTTPS URL pointing at this app.)
+
+### 5. Register the webhook in Aircall
+In the Aircall dashboard → Integrations & API → Webhook integration, set
+the URL to:
+```
+https://<your-deployed-domain>/webhooks/aircall?secret=<your WEBHOOK_SECRET>
+```
+Subscribe to these events only: `call.created`, `call.answered`, `call.hungup`.
+
+### 6. Confirm the number IDs
+Start the app (`npm start` locally, or check your host's logs after
+deploying). On startup it fetches your Aircall numbers and warns you if
+any ID in `AIRCALL_NUMBER_IDS` doesn't exist in your account — fix typos
+here before going further.
+
+### 7. Test it
+Call the managed number from a second phone while a third phone (or you)
+keeps it busy, and confirm:
+- The welcome message changes as queue size grows/shrinks.
+- Your app's logs show `[<numberId>] queue=N -> welcome set to ...` lines.
+- `GET https://<your-domain>/health` returns `{"status":"ok"}`.
+
+---
+
+## What to change if you deploy a second/separate environment
+(e.g. a staging Aircall account, or a second business line)
+
+- New `.env` file with its own `AIRCALL_API_ID/TOKEN`, `AIRCALL_NUMBER_IDS`,
+  fresh `WEBHOOK_SECRET`, and that deployment's own `PUBLIC_BASE_URL`.
+- Register a separate webhook in that Aircall account pointing to that
+  deployment's URL.
+- Everything else (code, audio generation) can be reused as-is.
+
+## Limitations / things to keep in mind
+- In-memory queue state resets if the app restarts — acceptable for most
+  cases, but for high-reliability production use, swap `lib/queueStore.js`
+  internals for Redis or similar (the function signatures are already
+  isolated for exactly this kind of swap).
+- Aircall's API rate limit is 60 requests/minute — fine for typical queue
+  volumes, but if you expect very high call-arrival rates, consider
+  batching updates or reverting to range-based announcements ("5-10
+  callers ahead") instead of exact counts.
+- This is built for "Classic" Aircall numbers. If your queue number is an
+  IVR entry point, you'll need to also track the numbers it routes calls
+  to, since some webhook events behave differently for IVR numbers.

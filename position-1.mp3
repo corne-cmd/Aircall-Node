@@ -1,0 +1,59 @@
+/**
+ * Tracks, per Aircall phone number, which inbound calls are currently
+ * waiting to be answered ("waiting") and which are still active but
+ * already answered ("general" minus "waiting" = being handled).
+ *
+ * This is in-memory only. If the process restarts, queue state resets.
+ * For production with multiple server instances, replace this module's
+ * internals with a shared store (e.g. Redis) — the function signatures
+ * below are the only thing the rest of the app depends on.
+ */
+
+const queues = new Map(); // numberId -> { general: Map<callId, meta>, waiting: Map<callId, meta> }
+
+function ensureNumber(numberId) {
+  if (!queues.has(numberId)) {
+    queues.set(numberId, { general: new Map(), waiting: new Map() });
+  }
+  return queues.get(numberId);
+}
+
+function addCall(numberId, callId, meta) {
+  const q = ensureNumber(numberId);
+  q.general.set(callId, meta);
+  q.waiting.set(callId, meta);
+}
+
+function markAnswered(numberId, callId) {
+  const q = ensureNumber(numberId);
+  q.waiting.delete(callId);
+}
+
+function removeCall(numberId, callId) {
+  const q = ensureNumber(numberId);
+  q.general.delete(callId);
+  q.waiting.delete(callId);
+}
+
+/** Number of callers currently waiting (not yet answered) for a number. */
+function waitingCount(numberId) {
+  return ensureNumber(numberId).waiting.size;
+}
+
+/** All numberIds currently tracked. */
+function trackedNumberIds() {
+  return Array.from(queues.keys());
+}
+
+function initNumber(numberId) {
+  ensureNumber(numberId);
+}
+
+module.exports = {
+  addCall,
+  markAnswered,
+  removeCall,
+  waitingCount,
+  trackedNumberIds,
+  initNumber,
+};

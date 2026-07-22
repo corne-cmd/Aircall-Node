@@ -1,0 +1,118 @@
+require('dotenv').config();
+const express = require('express');
+const path = require('path');
+
+const aircall = require('./lib/aircallClient');
+const store = require('./lib/queueStore');
+const { urlForPosition } = require('./lib/audioMap');
+
+const app = express();
+app.use(express.json());
+
+const PORT = process.env.PORT || 3000;
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+const MANAGED_NUMBER_IDS = (process.env.AIRCALL_NUMBER_IDS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+// Serve the pre-generated MP3s publicly at https://<host>/audio/<file>.mp3
+app.use('/audio', express.static(path.join(__dirname, 'audio')));
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+/**
+ * Recomputes the queue size for a number and pushes an updated welcome
+ * message to Aircall if needed. Called after every relevant event.
+ */
+async function syncWelcomeMessage(numberId) {
+  const waiting = store.waitingCount(numberId);
+  const url = urlForPosition(waiting);
+  try {
+    await aircall.updateWelcomeMessage(numberId, url);
+    console.log(`[${numberId}] queue=${waiting} -> welcome set to ${url}`);
+  } catch (err) {
+    console.error(`[${numberId}] failed to update welcome message:`, err.message);
+  }
+}
+
+app.post('/webhooks/aircall', async (req, res) => {
+  // Basic shared-secret check — see README "Securing the webhook"
+  if (WEBHOOK_SECRET && req.query.secret !== WEBHOOK_SECRET) {
+    return res.sendStatus(401);
+  }
+
+  // Acknowledge immediately; Aircall disables webhooks after repeated
+  // failures/timeouts, so do the real work after responding.
+  res.sendStatus(200);
+
+  const { event, data } = req.body || {};
+  if (!data || data.direction !== 'inbound') return;
+
+  const numberId = String(data.number?.id);
+  if (!MANAGED_NUMBER_IDS.includes(numberId)) return; // ignore numbers we don't manage
+
+  const callId = data.id;
+
+  try {
+    switch (event) {
+      case 'call.created': {
+        // Position for THIS caller = however many are already waiting.
+        // (Note: because this webhook fires after the call has already
+        // started ringing, this caller's own greeting may reflect the
+        // state from just before they joined — the update mainly keeps
+        // the number accurate for whoever calls next. See README.)
+        store.addCall(numberId, callId, {
+          startedAt: data.started_at,
+          phoneNumber: data.raw_digits,
+        });
+        await syncWelcomeMessage(numberId);
+        break;
+      }
+
+      case 'call.answered': {
+        store.markAnswered(numberId, callId);
+        await syncWelcomeMessage(numberId);
+        break;
+      }
+
+      case 'call.hungup': {
+        store.removeCall(numberId, callId);
+        await syncWelcomeMessage(numberId);
+        break;
+      }
+
+      default:
+        break; // ignore other events (call.ringing_on_agent etc.)
+    }
+  } catch (err) {
+    console.error('Error handling webhook event:', err);
+  }
+});
+
+async function start() {
+  if (!process.env.PUBLIC_BASE_URL || process.env.PUBLIC_BASE_URL.includes('your-deployed-domain')) {
+    console.warn('WARNING: PUBLIC_BASE_URL is not set to your real deployed URL yet.');
+  }
+
+  MANAGED_NUMBER_IDS.forEach((id) => store.initNumber(id));
+
+  try {
+    const numbers = await aircall.listNumbers();
+    const foundIds = numbers.map((n) => String(n.id));
+    MANAGED_NUMBER_IDS.forEach((id) => {
+      if (!foundIds.includes(id)) {
+        console.warn(`WARNING: configured AIRCALL_NUMBER_IDS contains ${id}, which was not found in your Aircall account.`);
+      }
+    });
+  } catch (err) {
+    console.error('Could not verify Aircall number IDs at startup:', err.message);
+  }
+
+  app.listen(PORT, () => {
+    console.log(`Aircall queue announcer listening on port ${PORT}`);
+    console.log(`Webhook URL to register in Aircall: ${process.env.PUBLIC_BASE_URL}/webhooks/aircall?secret=${WEBHOOK_SECRET}`);
+  });
+}
+
+start();

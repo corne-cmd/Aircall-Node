@@ -1,0 +1,25 @@
+const MAX_POSITION = parseInt(process.env.MAX_ANNOUNCED_POSITION || '15', 10);
+
+/**
+ * Given how many callers are ahead of the next inbound caller, return the
+ * public URL of the MP3 that should become the number's welcome message.
+ *
+ * position 0            -> default welcome (no one ahead)
+ * position 1..MAX       -> position-<n>.mp3 ("there are N callers ahead of you")
+ * position > MAX        -> position-max.mp3 ("several callers ahead")
+ *
+ * File names must match whatever scripts/generateAudio.js produced in /audio.
+ */
+function urlForPosition(position) {
+  const base = process.env.PUBLIC_BASE_URL.replace(/\/$/, '');
+
+  if (position <= 0) {
+    return `${base}/audio/position-0.mp3`;
+  }
+  if (position > MAX_POSITION) {
+    return `${base}/audio/position-max.mp3`;
+  }
+  return `${base}/audio/position-${position}.mp3`;
+}
+
+module.exports = { urlForPosition, MAX_POSITION };

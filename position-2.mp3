@@ -1,0 +1,57 @@
+const AIRCALL_BASE = 'https://api.aircall.io/v1';
+
+function authHeader() {
+  const token = Buffer.from(
+    `${process.env.AIRCALL_API_ID}:${process.env.AIRCALL_API_TOKEN}`
+  ).toString('base64');
+  return `Basic ${token}`;
+}
+
+async function aircallRequest(path, options = {}) {
+  const res = await fetch(`${AIRCALL_BASE}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: authHeader(),
+      ...(options.headers || {}),
+    },
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Aircall API ${path} failed: ${res.status} ${body}`);
+  }
+
+  // Some Aircall endpoints (e.g. welcome message update) return 204/empty body
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+/** GET /v1/numbers — used at startup to confirm configured number IDs exist. */
+async function listNumbers() {
+  const data = await aircallRequest('/numbers?per_page=50');
+  return data.numbers;
+}
+
+/**
+ * PUT /v1/numbers/{id} — updates the welcome message MP3 for a number.
+ * `welcomeMessageUrl` must be a public HTTPS URL to an MP3 file.
+ */
+async function updateWelcomeMessage(numberId, welcomeMessageUrl) {
+  return aircallRequest(`/numbers/${numberId}`, {
+    method: 'PUT',
+    body: JSON.stringify({ messages: { welcome: welcomeMessageUrl } }),
+  });
+}
+
+/**
+ * POST /v1/calls/{id}/insight_cards — optional agent-facing queue visibility.
+ */
+async function postInsightCard(callId, contents) {
+  return aircallRequest(`/calls/${callId}/insight_cards`, {
+    method: 'POST',
+    body: JSON.stringify({ contents }),
+  });
+}
+
+module.exports = { listNumbers, updateWelcomeMessage, postInsightCard };
